@@ -172,7 +172,7 @@ Commands, one per line on stdin:
 The helper advertises its protocol features in the ready event, for example:
 
 ```json
-{"type": "ready", "version": "0.3.0", "features": ["exclude_subnets"]}
+{"type": "ready", "version": "0.4.0", "features": ["exclude_subnets"]}
 ```
 
 Check for `exclude_subnets` in `features` before using the command. An older
