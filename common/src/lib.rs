@@ -13,6 +13,24 @@ pub const GLOBAL_DOWN: u32 = 0;
 pub const GLOBAL_UP: u32 = 1;
 pub const MAX_BUCKETS: u32 = 1024;
 
+/// Maximum number of distinct network exclusions in one update.
+pub const MAX_SUBNETS: usize = 256;
+
+/// A trie key contains a generation (4 bytes), address family (1 byte),
+/// and the remote address (16 bytes, with IPv4 in the first 4).
+pub const EXCLUSION_KEY_BYTES: usize = 21;
+pub const EXCLUSION_HEADER_BITS: u32 = 40;
+
+/// Build the key in network byte order, shared by userspace and eBPF.
+#[inline(always)]
+pub fn exclusion_key(generation: u32, family: u8, remote: [u8; 16]) -> [u8; EXCLUSION_KEY_BYTES] {
+    let mut key = [0; EXCLUSION_KEY_BYTES];
+    key[..4].copy_from_slice(&generation.to_be_bytes());
+    key[4] = family;
+    key[5..].copy_from_slice(&remote);
+    key
+}
+
 pub const LOOPBACK_IFINDEX: u32 = 1;
 
 /// Address families in [`FlowKey::family`].

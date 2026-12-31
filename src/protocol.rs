@@ -6,14 +6,24 @@
 //! {"cmd": "interface", "name": "wlan0"}
 //! {"cmd": "limit", "app": "org.mozilla.firefox", "down": 2500000, "up": null}
 //! {"cmd": "limit", "app": null, "down": 10000000, "up": 1000000}
+//! {"cmd": "exclude_subnets", "request_id": 1, "subnets": ["192.168.0.0/16", "fd00::/64"]}
 //! {"cmd": "stop"}
 //! ```
 //!
 //! `app` is an app or service id as reported in samples; `null` limits every
 //! app together. Rates are bytes per second; `null` removes the limit.
+//! `exclude_subnets` replaces the IPv4/IPv6 CIDR exclusions from global
+//! limits. An empty list clears them. Per-app limits still apply.
+//!
+//! The ready event advertises the supported features. Clients can look for
+//! `exclude_subnets` in its `features` array before sending that command.
+//! An optional unsigned integer `request_id` on `exclude_subnets` is echoed
+//! in `subnets_updated` on success or `error` if applying the list fails.
+//! Without an id, the command remains fire-and-forget (errors are still
+//! reported). Malformed commands may produce an uncorrelated error.
 //!
 //! Events, one JSON object per line on stdout: `ready`, `sample` (once a
-//! second), `error` and `stopped`.
+//! second), `subnets_updated`, `error` and `stopped`.
 
 use crate::apps::Kind;
 use serde::{Deserialize, Serialize};
@@ -29,15 +39,36 @@ pub enum Command {
         down: Option<u64>,
         up: Option<u64>,
     },
+    /// Replace the subnets excluded from global rate limits.
+    /// An empty list removes all exclusions.
+    #[serde(rename = "exclude_subnets")]
+    ExcludeSubnets {
+        subnets: Vec<String>,
+        /// Echoed in the reply when present; omitted by legacy clients.
+        #[serde(default)]
+        request_id: Option<u64>,
+    },
     Stop,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Event {
-    Ready { version: String },
+    Ready {
+        version: String,
+        features: Vec<&'static str>,
+    },
     Sample(Sample),
-    Error { message: String },
+    /// The replacement list is active.
+    #[serde(rename = "subnets_updated")]
+    SubnetsUpdated {
+        request_id: u64,
+    },
+    Error {
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+    },
     Stopped,
 }
 
@@ -139,6 +170,101 @@ mod tests {
         );
         assert_eq!(parse(r#"{"cmd":"stop"}"#), Command::Stop);
         assert!(serde_json::from_str::<Command>(r#"{"cmd":"nope"}"#).is_err());
+    }
+
+    #[test]
+    fn parses_subnet_exclusions() {
+        let parse = |s: &str| serde_json::from_str::<Command>(s).unwrap();
+
+        assert_eq!(
+            parse(r#"{"cmd":"exclude_subnets","subnets":["192.168.1.0/24","fd00::/64"]}"#),
+            Command::ExcludeSubnets {
+                subnets: vec!["192.168.1.0/24".into(), "fd00::/64".into()],
+                request_id: None,
+            }
+        );
+
+        assert_eq!(
+            parse(r#"{"cmd":"exclude_subnets","subnets":[]}"#),
+            Command::ExcludeSubnets {
+                subnets: vec![],
+                request_id: None
+            }
+        );
+
+        assert!(serde_json::from_str::<Command>(r#"{"cmd":"exclude_subnets"}"#).is_err());
+
+        assert!(
+            serde_json::from_str::<Command>(r#"{"cmd":"exclude_subnets","subnets":[123]}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_subnet_request_ids() {
+        let parse = |s: &str| serde_json::from_str::<Command>(s).unwrap();
+        assert_eq!(
+            parse(r#"{"cmd":"exclude_subnets","subnets":[],"request_id":42}"#),
+            Command::ExcludeSubnets {
+                subnets: vec![],
+                request_id: Some(42)
+            }
+        );
+        assert_eq!(
+            parse(r#"{"cmd":"exclude_subnets","subnets":[],"request_id":0}"#),
+            Command::ExcludeSubnets {
+                subnets: vec![],
+                request_id: Some(0)
+            }
+        );
+        assert_eq!(
+            parse(r#"{"cmd":"exclude_subnets","subnets":[],"request_id":null}"#),
+            Command::ExcludeSubnets {
+                subnets: vec![],
+                request_id: None
+            }
+        );
+        for invalid in ["-1", "1.5", "\"42\"", "18446744073709551616"] {
+            let command =
+                format!(r#"{{"cmd":"exclude_subnets","subnets":[],"request_id":{invalid}}}"#);
+            assert!(
+                serde_json::from_str::<Command>(&command).is_err(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn writes_subnet_protocol_events() {
+        use serde_json::{json, to_value};
+        assert_eq!(
+            to_value(Event::Ready {
+                version: "0.3.0".into(),
+                features: vec!["exclude_subnets"],
+            })
+            .unwrap(),
+            json!({"type":"ready","version":"0.3.0","features":["exclude_subnets"]})
+        );
+        assert_eq!(
+            to_value(Event::SubnetsUpdated { request_id: 42 }).unwrap(),
+            json!({"type":"subnets_updated","request_id":42})
+        );
+        assert_eq!(
+            to_value(Event::Error {
+                message: "invalid subnet".into(),
+                request_id: Some(42),
+            })
+            .unwrap(),
+            json!({"type":"error","message":"invalid subnet","request_id":42})
+        );
+        assert_eq!(
+            to_value(Event::Error {
+                message: "bad command".into(),
+                request_id: None,
+            })
+            .unwrap(),
+            json!({"type":"error","message":"bad command"})
+        );
     }
 
     #[test]

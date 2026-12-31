@@ -12,7 +12,8 @@
 //!   as ones created before netleash started, count for their cgroup only.
 //! - `cgroup_buckets` assigns a cgroup a token bucket per direction; packets
 //!   over the bucket's rate are dropped. Buckets [`GLOBAL_DOWN`] and
-//!   [`GLOBAL_UP`] limit every app together.
+//!   [`GLOBAL_UP`] limit every app together, except traffic matching the
+//!   configured global subnet exclusions.
 //!
 //! Only traffic on the interface set in `config` is counted or limited.
 
@@ -31,7 +32,10 @@ use aya_ebpf::{
         generated::{bpf_get_socket_cookie, bpf_skb_cgroup_id},
     },
     macros::{cgroup_skb, cgroup_sock, map},
-    maps::{Array, HashMap, LruHashMap, LruPerCpuHashMap, PerCpuHashMap},
+    maps::{
+        Array, HashMap, LruHashMap, LruPerCpuHashMap, PerCpuHashMap,
+        lpm_trie::{Key as LpmKey, LpmTrie},
+    },
     programs::{SkBuffContext, SockContext},
 };
 use core::{
@@ -40,7 +44,8 @@ use core::{
 };
 use netleash_common::{
     AF_INET, AF_INET6, AppCounters, Bucket, BucketKey, Comm, Config, DIR_DOWN, DIR_UP,
-    FlowCounters, FlowKey, GLOBAL_DOWN, GLOBAL_UP, LOOPBACK_IFINDEX, MAX_BUCKETS, ProcessKey,
+    EXCLUSION_HEADER_BITS, EXCLUSION_KEY_BYTES, FlowCounters, FlowKey, GLOBAL_DOWN, GLOBAL_UP,
+    LOOPBACK_IFINDEX, MAX_BUCKETS, MAX_SUBNETS, ProcessKey, exclusion_key,
 };
 
 /// Atomically add to a value in a map and return what it held before.
@@ -111,6 +116,37 @@ static CGROUP_BUCKETS: HashMap<BucketKey, u32> = HashMap::with_max_entries(16384
 
 #[map(name = "buckets")]
 static BUCKETS: Array<Bucket> = Array::with_max_entries(MAX_BUCKETS, 0);
+
+/// The current exclusion generation; zero means no exclusions.
+#[map(name = "exclude_gen")]
+static EXCLUDE_GEN: Array<u32> = Array::with_max_entries(1, 0);
+
+/// Space for the active list and one staged or previous generation. The value
+/// is a byte because it follows the 21-byte key unaligned.
+#[map(name = "excluded_nets")]
+static EXCLUDED_NETS: LpmTrie<[u8; EXCLUSION_KEY_BYTES], u8> =
+    LpmTrie::with_max_entries((MAX_SUBNETS * 2) as u32, 0);
+
+/// Whether the packet's remote address is exempt from global limits.
+#[inline(always)]
+fn global_excluded(flow: &FlowKey) -> bool {
+    let Some(generation) = EXCLUDE_GEN.get(0).copied() else {
+        return false;
+    };
+    if generation == 0 {
+        return false;
+    }
+    let address_bits = match flow.family {
+        AF_INET => 32,
+        AF_INET6 => 128,
+        _ => return false,
+    };
+    let key = LpmKey::new(
+        EXCLUSION_HEADER_BITS + address_bits,
+        exclusion_key(generation, flow.family, flow.remote),
+    );
+    EXCLUDED_NETS.get(&key).is_some()
+}
 
 #[cgroup_skb(ingress)]
 pub fn netleash_ingress(ctx: SkBuffContext) -> i32 {
@@ -221,13 +257,13 @@ fn bucket_of(cgroup: u64, direction: u32) -> Option<u32> {
 /// Whether a download packet fits the cgroup's bucket and the global one.
 /// Incoming packets can't be delayed, only dropped; TCP then slows down.
 #[inline(always)]
-fn download_allowed(cgroup: u64, len: u32, now: u64) -> bool {
+fn download_allowed(cgroup: u64, len: u32, now: u64, excluded: bool) -> bool {
     if let Some(index) = bucket_of(cgroup, DIR_DOWN)
         && !take(index, len, now)
     {
         return false;
     }
-    take(GLOBAL_DOWN, len, now)
+    excluded || take(GLOBAL_DOWN, len, now)
 }
 
 /// How far ahead an upload packet may be scheduled before it is dropped.
@@ -272,12 +308,16 @@ fn pace(index: u32, len: u32, now: u64) -> Option<u64> {
 /// `fq` queueing discipline honors (Earliest Departure Time); without `fq`
 /// the horizon still drops what is over the rate.
 #[inline(always)]
-fn upload_departure(cgroup: u64, len: u32, now: u64) -> Option<u64> {
+fn upload_departure(cgroup: u64, len: u32, now: u64, excluded: bool) -> Option<u64> {
     let own = match bucket_of(cgroup, DIR_UP) {
         Some(index) => pace(index, len, now)?,
         None => 0,
     };
-    let global = pace(GLOBAL_UP, len, now)?;
+    let global = if excluded {
+        0
+    } else {
+        pace(GLOBAL_UP, len, now)?
+    };
     Some(own.max(global))
 }
 
@@ -362,8 +402,14 @@ fn handle(ctx: &SkBuffContext, direction: u32) -> i32 {
     // SAFETY: plain helper calls on the program's own context.
     let cgroup = unsafe { bpf_skb_cgroup_id(skb) };
     let now = unsafe { bpf_ktime_get_ns() };
+    let mut key = FlowKey {
+        cgroup,
+        ..FlowKey::default()
+    };
+    let headers = parse(ctx, protocol, direction, &mut key);
+    let excluded = headers.is_some() && global_excluded(&key);
     if direction == DIR_UP {
-        let Some(departure) = upload_departure(cgroup, len, now) else {
+        let Some(departure) = upload_departure(cgroup, len, now, excluded) else {
             return DROP;
         };
         // SAFETY: cgroup_skb egress programs may set the timestamp. Keep a
@@ -373,15 +419,10 @@ fn handle(ctx: &SkBuffContext, direction: u32) -> i32 {
                 (*skb).tstamp = departure;
             }
         }
-    } else if !download_allowed(cgroup, len, now) {
+    } else if !download_allowed(cgroup, len, now, excluded) {
         return DROP;
     }
 
-    let mut key = FlowKey {
-        cgroup,
-        ..FlowKey::default()
-    };
-    let headers = parse(ctx, protocol, direction, &mut key);
     // Bytes as the interface counts them: each extra segment of a GSO/GRO
     // packet repeats the IP and transport headers. (Userspace adds the
     // link-layer header per frame.)
